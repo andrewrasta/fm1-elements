@@ -35,6 +35,19 @@ static inline void *fl_far(void *p) { void *volatile q = p; return q; }
 #define T4_CNT          REG32(0x10804u)            /* TIMER4, 24 MHz free-running */
 
 #define FL_XIP(off)     FM1_XIP(off)              /* fm1_xip.h */
+#if BOARD_SMK37
+#define FL_JEDEC_OK(id) ((id) == 0xEB6014u || (id) == 0x856014u || (id) == 0xB36014u)
+#define FL_DATA_LO      0x000B4000u                /* SMK-37 Elements settings (12 KiB) */
+#define FL_DATA_HI      0x000B7000u
+#define FL_GLOB_LO      0x000B4000u
+#define FL_GLOB_HI      0x000B7000u
+#define FL_OTA_LO       0x000BB000u                /* SMK-37 M-UPGRADE loader staging */
+#define FL_OTA_HI       0x000C0000u
+#define FL_SMK_PROTECTED(off, n) (FL_IN(off, n, 0x00000u, 0x04000u) || \
+                                  ((uint32_t)(off) < 0xC2000u && (uint32_t)(off) + (uint32_t)(n) > 0xC0000u) || \
+                                  ((uint32_t)(off) < 0xFE000u && (uint32_t)(off) + (uint32_t)(n) > 0xF4000u) || \
+                                  ((uint32_t)(off) + (uint32_t)(n) > 0xFF000u))
+#else
 #define FL_JEDEC_OK(id) ((id) == 0x856014u || (id) == 0xB36014u)   /* the FM-1's part up to 2026, the newer FM-1s' */
 #define FL_DATA_LO      0x00097000u                /* Felucca main store */
 #define FL_DATA_HI      0x000E0000u
@@ -42,6 +55,8 @@ static inline void *fl_far(void *p) { void *volatile q = p; return q; }
 #define FL_GLOB_HI      0x000FF000u
 #define FL_OTA_LO       0x000E0000u                /* M-UPGRADE loader staging, ota.c */
 #define FL_OTA_HI       0x000E5000u
+#define FL_SMK_PROTECTED(off, n) 0
+#endif
 /* [off, off + n) inside [lo, hi), without wrapping: off + n can overflow, and
  * the 1 MiB part ignores the high address bits, so a wrapped range lands low. */
 #define FL_IN(off, n, lo, hi) ((uint32_t)(off) >= (lo) && (uint32_t)(off) <= (hi) && \
@@ -51,7 +66,7 @@ static inline void *fl_far(void *p) { void *volatile q = p; return q; }
 /* Where the RAM driver may erase / program. The app build allows only its own
  * data regions; the update loader (firmware/loader) defines its own window. */
 #ifndef FL_RANGE_OK
-#define FL_RANGE_OK(off, n) (FL_STORE_OK(off, n) || FL_IN(off, n, FL_OTA_LO, FL_OTA_HI))
+#define FL_RANGE_OK(off, n) (!FL_SMK_PROTECTED(off, n) && (FL_STORE_OK(off, n) || FL_IN(off, n, FL_OTA_LO, FL_OTA_HI)))
 #endif
 
 typedef struct { uint32_t sfc_con, spi_con; } fl_saved_t;
@@ -234,12 +249,17 @@ static RAMFN int fl_read_ram(uint32_t off, uint8_t *dst, uint32_t n)   /* 0x0B f
  * as an unencrypted XIP window (as the SDK's IOCTL_SET_VM_INFO does). */
 static void fl_plain_window_init(void)
 {
+#if BOARD_SMK37
+    const uint32_t base = 0x9D000u;
+#else
+    const uint32_t base = 0x93000u;
+#endif
     SFCENC_CON &= (uint8_t)~2u;
-    SFCENC_UNENC_L = FL_XIP(0x93000u);            /* 0x0208F000 */
+    SFCENC_UNENC_L = FL_XIP(base);
     SFCENC_UNENC_H = 0x07FFFFFFu;
     SFCENC_CON |= 2u;
     __asm__ volatile("cli" ::: "memory");
-    fl_inval(0x93000u, 0x100000u - 0x93000u);     /* drop any decrypted lines */
+    fl_inval(base, 0x100000u - base);     /* drop any decrypted lines */
     __asm__ volatile("csync\n\tsti" ::: "memory");
 }
 

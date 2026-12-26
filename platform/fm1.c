@@ -16,11 +16,18 @@
 #include "fm1_sys.h"
 #include "fm1_irq.h"
 #include "fm1_guard.h"
+#if BOARD_SMK37
+#include "smk_input.h"
+#include "smk_uart_tx.h"
+#else
 #include "fm1_input.h"
+#endif
 #include "fm1_timer.h"
 #include "fm1_lcd_hw.h"
 #include "fm1_audio.h"
+#if !BOARD_SMK37
 #include "fm1_adc.h"
+#endif
 #include "bootguard.h"
 
 #ifndef APP_NAME
@@ -54,16 +61,24 @@ static volatile uint8_t in_audio;   /* the audio interrupt is running */
 #include "clock.c"
 #define MIDI_RT(status, source) clock_in(status, source, fm1_ticks()) /* clock and transport: the helper's */
 #endif
+#if BOARD_SMK37
+#include "smk_midi_out.h"
+#endif
 #include "usb.c"
-#if FOMA_TRS_MIDI
+#if FOMA_TRS_MIDI && !BOARD_SMK37
 #include "midi_uart.c"
 #endif
 
-/* ---- flash: read anywhere; erase / program only the update's staging area and the settings sectors
- * (Felucca's globals, 0xFC000..0xFF000: below them are the update records, above the MAC key) */
+/* ---- flash: read anywhere; erase / program only the update's staging area and the settings sectors */
+#if BOARD_SMK37
+#define SETTINGS_AT 0x000B4000u
+#define SETTINGS_END 0x000B7000u
+#define FL_RANGE_OK(off, n) (!FL_SMK_PROTECTED(off, n) && (FL_IN(off, n, FL_OTA_LO, FL_OTA_HI) || FL_IN(off, n, SETTINGS_AT, SETTINGS_END)))
+#else
 #define SETTINGS_AT 0x000FC000u
 #define SETTINGS_END 0x000FF000u
 #define FL_RANGE_OK(off, n) (FL_IN(off, n, FL_OTA_LO, FL_OTA_HI) || FL_IN(off, n, SETTINGS_AT, SETTINGS_END))
+#endif
 #if FOMA_BLUETOOTH
 #define FL_UID /* the flash's unique ID: the Bluetooth address */
 #endif
@@ -86,7 +101,14 @@ static int st_read(uint32_t off, void *dst, uint32_t n) {
 }
 
 static uint8_t recovery_active;
+#if BOARD_SMK37
+#ifndef SMK_MODEL
+#define SMK_MODEL "SMK-37 Pro"
+#endif
+#define OTA_IDENTITY (recovery_active ? SMK_MODEL "_000" : FELUCCA_ID)
+#else
 #define OTA_IDENTITY (recovery_active ? "FM-1_000" : FELUCCA_ID)
+#endif
 static void platform_frame(uint32_t cmd, const uint8_t *b, uint32_t n);
 #define OTA_MORE platform_frame
 #include "ota.c"
@@ -284,6 +306,117 @@ uint32_t micros(void) { return fm1_micros(); }
 /* ---- the panel, as seen by one pass of loop() */
 static uint32_t in_keys, in_kp, in_kr, in_btn, in_bp, in_br, in_master = 512;
 static int32_t in_enc[ENC_COUNT];
+#if BOARD_SMK37
+/* SMK-37 -> Elements mapping:
+ *   16 RGB pads       -> 16 white keys (drums / scale / live punch-in FX / 8-layer mixer / 16-step seq)
+ *   37 velocity keys  -> middle 27 keys + outer 10 keys via MIDI-in
+ *   18 buttons        -> natural labels (FX=FX, SCALE=SEL, CHORD=ENV, NOTE REPEAT=LFO, PARA=EDIT,
+ *                        GLOBE or BT=GLO/DUO hold, PATCH=HOME, KNOB BANK=SAVE, ARP=ARP, SEQ=SEQ,
+ *                        SEQ PLAY=PLAY, SEQ REC=REC, OCTAVE-/+=OCT-/+, </> = SELECT -/+)
+ *   8 knobs + 4 faders-> K1=MASTER, K2=SELECT, K3=ALGORITHM, K4=PRESETS, K5..K8 + Faders 1..4=KNOB 1..4 */
+static const uint8_t SMK_WHITES[16] = {0, 2, 4, 6, 7, 9, 11, 12, 14, 16, 18, 19, 21, 23, 24, 26};
+static const uint8_t SMK_BTN_TO_FM1[18] = {
+    BTN_SAVE,     /* 0 KNOB BANK -> SAVE */
+    0xFF,         /* 1 FADER BANK */
+    0xFF,         /* 2 < (-> SELECT -1) */
+    0xFF,         /* 3 > (-> SELECT +1) */
+    BTN_OCT_DOWN, /* 4 OCTAVE- */
+    BTN_OCT_UP,   /* 5 OCTAVE+ */
+    BTN_ARP,      /* 6 ARP */
+    BTN_LFO,      /* 7 NOTE REPEAT -> LFO */
+    BTN_SEL,      /* 8 SCALE -> SEL (layer mix) */
+    BTN_ENV,      /* 9 CHORD -> ENV */
+    BTN_GLO,      /* 10 GLOBE -> GLO / hold DUO */
+    BTN_GLO,      /* 11 BT -> GLO / hold DUO (intuitive wireless DUO shortcut!) */
+    BTN_HOME,     /* 12 PATCH -> HOME */
+    BTN_EDIT,     /* 13 PARA -> EDIT / Undo */
+    BTN_FX,       /* 14 FX */
+    BTN_SEQ,      /* 15 SEQ */
+    BTN_PLAY,     /* 16 SEQ PLAY */
+    BTN_REC,      /* 17 SEQ REC */
+};
+static const uint8_t SMK_FM1_TO_LED[BTN_COUNT] = {
+    4, 5, 14, 8, 9, 7, 13, 10, 12, 0, 6, 15, 16, 17
+};
+static uint8_t smk_pad_on[16], smk_pad_dirty = 1;
+static uint8_t smk_pad_dma[16u * 24u + 8u] __attribute__((aligned(4)));
+static uint8_t smk_fader_init;
+static int16_t smk_fader_ref[4];
+static uint32_t smk_raw_btn_prev;
+
+static void smk_padleds_flush(void) {
+  if (!smk_pad_dirty) return;
+  smk_pad_dirty = 0;
+  lcd_sync();
+  uint32_t o = 0;
+  for (uint32_t i = 0; i < 16u; i++) {
+    uint8_t g = smk_pad_on[i] ? 52u : 4u;
+    uint8_t r = smk_pad_on[i] ? 32u : 2u;
+    uint8_t b = smk_pad_on[i] ? 64u : 8u;
+    uint8_t grb[3] = {g, r, b};
+    for (uint32_t c = 0; c < 3u; c++)
+      for (int bit = 7; bit >= 0; bit--)
+        smk_pad_dma[o++] = (grb[c] & (1u << bit)) ? 0xFCu : 0xC0u;
+  }
+  for (uint32_t i = 0; i < 8u; i++) smk_pad_dma[o++] = 0;
+  fm1_padled_send(smk_pad_dma, o);
+  fm1_lcd_wait();
+  fm1_padled_done();
+}
+
+static void input_snapshot(void) {
+  uint32_t now = fm1_in.notes, taps = fm1_input_note_edges();
+  int32_t ek;
+  while ((ek = smk_extkey_take()) >= 0) {
+    uint32_t k = (uint32_t)(ek >> 8) & 0x3Fu, vel = (uint32_t)ek & 0x7Fu;
+    uint32_t note = 48u + k;
+    uint32_t st = vel ? 0x90u : 0x80u;
+    uint32_t pk = (st >> 4) | (st << 8) | (note << 16) | (vel << 24);
+    if (mi_w - mi_r < MQ) {
+      midi_in_q[mi_w % MQ] = pk;
+      RING_PUBLISH();
+      mi_w++;
+    }
+  }
+  in_kp = taps | (now & ~in_keys);
+  in_kr = (in_keys & ~now) | (taps & ~now);
+  in_keys = now;
+  uint32_t raw_rel = 0, raw_pr = fm1_input_edges(&raw_rel);
+  uint32_t raw_now = fm1_in.buttons;
+  uint32_t mapped = 0;
+  for (uint32_t i = 0; i < 18u; i++)
+    if ((raw_now & (1u << i)) && SMK_BTN_TO_FM1[i] < BTN_COUNT)
+      mapped |= (1u << SMK_BTN_TO_FM1[i]);
+  in_bp = mapped & ~in_btn;
+  in_br = in_btn & ~mapped;
+  in_btn = mapped;
+  /* K2=SELECT, K3=ALGORITHM, K4=PRESETS, K5..K8=KNOB1..4 (K1 is virtual MASTER) */
+  in_enc[ENC_SELECT] = fm1_enc_take(1);
+  in_enc[ENC_ALGORITHM] = fm1_enc_take(2);
+  in_enc[ENC_PRESETS] = fm1_enc_take(3);
+  in_enc[ENC_KNOB1] = fm1_enc_take(4);
+  in_enc[ENC_KNOB2] = fm1_enc_take(5);
+  in_enc[ENC_KNOB3] = fm1_enc_take(6);
+  in_enc[ENC_KNOB4] = fm1_enc_take(7);
+  if (raw_pr & (1u << SMK_BTN_LEFT)) in_enc[ENC_SELECT] -= 1;
+  if (raw_pr & (1u << SMK_BTN_RIGHT)) in_enc[ENC_SELECT] += 1;
+  smk_raw_btn_prev = raw_now;
+  /* Faders 1..4 smoothly nudge KNOB 1..4 (1 detent per 4 steps) */
+  if (!smk_fader_init) {
+    for (uint32_t f = 0; f < 4u; f++) smk_fader_ref[f] = (int16_t)fm1_in.fader[f];
+    smk_fader_init = 1;
+  } else {
+    for (uint32_t f = 0; f < 4u; f++) {
+      int32_t diff = (int32_t)fm1_in.fader[f] - (int32_t)smk_fader_ref[f];
+      int32_t steps = diff / 4;
+      if (steps) {
+        in_enc[ENC_KNOB1 + f] += steps;
+        smk_fader_ref[f] = (int16_t)(smk_fader_ref[f] + steps * 4);
+      }
+    }
+  }
+}
+#else
 static void input_snapshot(void) {
   uint32_t now = fm1_in.notes, taps = fm1_input_note_edges(), rel, e;
   in_kp = taps | (now & ~in_keys);
@@ -296,6 +429,7 @@ static void input_snapshot(void) {
     in_enc[e] = fm1_enc_take(e);
   }
 }
+#endif
 uint32_t keys(void) { return in_keys; }
 int key_held(int k) { return (unsigned)k < KEY_COUNT && (in_keys >> k & 1u); }
 int key_pressed(int k) { return (unsigned)k < KEY_COUNT && (in_kp >> k & 1u); }
@@ -309,16 +443,39 @@ uint32_t master_knob(void) { return in_master; }
 int battery_raw(void) { return (int)fm1_adc_read(FM1_ADC_BATT); }
 int usb_power(void) { return usb.config != 0 && !usb.suspended; }
 void led_key(int k, int on) {
+#if BOARD_SMK37
+  for (int i = 0; i < 16; i++) {
+    if (SMK_WHITES[i] == k) {
+      uint8_t v = (uint8_t)(on != 0);
+      if (smk_pad_on[i] != v) {
+        smk_pad_on[i] = v;
+        smk_pad_dirty = 1;
+      }
+      break;
+    }
+  }
+#else
   if ((unsigned)k < KEY_COUNT) {
     fm1_led_key(14u + (uint32_t)k, on);
   }
+#endif
 }
 void led_button(int b, int on) {
+#if BOARD_SMK37
+  if ((unsigned)b < BTN_COUNT) {
+    fm1_led_key(SMK_FM1_TO_LED[b], on);
+    if (b == BTN_GLO) fm1_led_key(11u, on); /* mirror GLO/DUO status on BT button LED too */
+  }
+#else
   if ((unsigned)b < BTN_COUNT) {
     fm1_led_key((uint32_t)b, on);
   }
+#endif
 }
 void led_backlight(int level) {
+#if BOARD_SMK37
+  (void)level;
+#else
   static const uint16_t NS[3] = {0, 1000, 4000}; /* the pulse a frame; a lit LED is ~95 us */
   static int8_t was = -1;
   level = level < 0 ? 0 : level > 2 ? 2
@@ -337,6 +494,7 @@ void led_backlight(int level) {
   }
   was = (int8_t)level;
   fm1_led_bg_ns = NS[level];
+#endif
 }
 void print(const char *s) { (void)s; }
 
@@ -347,6 +505,9 @@ void fm1_timer5_irq(void) {
   uint32_t t0 = fm1_ticks(), usb_due = sub % 5u == 0u;
   fm1_timer5_ack();
   fm1_input_tick();
+#if BOARD_SMK37
+  smo_tick();
+#endif
   acc += t0 - last;
   last = t0;
   while (acc >= 1000u * FM1_TICKS_PER_US) {
@@ -371,14 +532,14 @@ void fm1_timer5_irq(void) {
       uo_service();
     }
 #endif
-#if FOMA_TRS_MIDI
+#if FOMA_TRS_MIDI && !BOARD_SMK37
     uart_midi_poll();
 #endif
     return;
   }
   if (owed) {
     usb_poll();
-#if FOMA_TRS_MIDI
+#if FOMA_TRS_MIDI && !BOARD_SMK37
     uart_midi_poll();
 #endif
 #if FOMA_BLUETOOTH
@@ -552,20 +713,35 @@ void fm1_cstart(void) {
   lcd_fill(0, 0, 240, 240, C_BLACK);
   fm1_input_init();
   fm1_adc_init();
+#if BOARD_SMK37
+  if (flash_ok) {
+    fl_plain_window_init();
+    smk_trim_load((const void *)FL_XIP(SMK_TRIM_FLASH));
+  }
+#endif
   fm1_audio_init(abuf, HALF_WORDS, isr_alnk0, 3); /* (abuf is zero: .bss) */
   usb_start();
-#if FOMA_TRS_MIDI
+#if FOMA_TRS_MIDI && !BOARD_SMK37
   uart_midi_init();
+#endif
+#if BOARD_SMK37
+  smk_uart1_tx_init();
 #endif
   fm1_timer5_start(isr_timer5, 4);
   fm1_guard_lock_top();
   fm1_irq_enable_all();
   setup();
   screen_flush();
+#if BOARD_SMK37
+  smk_padleds_flush();
+#endif
   for (;;) {
     platform_poll();
     input_snapshot();
     loop();
     screen_flush();
+#if BOARD_SMK37
+    smk_padleds_flush();
+#endif
   }
 }

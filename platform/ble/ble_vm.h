@@ -29,9 +29,15 @@
 #include <stdint.h>
 #include "ble_cfg.h"
 
+#if BOARD_SMK37
+#define BLE_VM_HW 0x09D000u              /* stock SMK-37 VM (read-only) */
+#define BLE_VM_HW_SIZE 0x1000u
+#define BLE_VM_HW2 0x09E000u
+#else
 #define BLE_VM_HW 0x0E8000u              /* stock V15's VM on an FM-1 (measured, see above) */
 #define BLE_VM_HW_SIZE 0x1000u           /* (0x0E9000 is BTIF) */
 #define BLE_VM_HW2 0x0E7000u             /* a candidate for the second area: not measured */
+#endif
 #define BLE_VM_EMU_A 0x093000u           /* the emulator's area A (§14.1) */
 #define BLE_VM_EMU_B 0x095000u           /* the emulator's area B */
 #define BLE_VM_EMU_SIZE 0x2000u          /* the emulator's areas: 8 KiB each */

@@ -183,12 +183,24 @@ def ldr_wrap(image):
   return ldr_head(crc16(body), 0x20, len(body), 0x41, LOADER_NAME) + body
 
 
+BOARD = "fm1"
+MODEL = "pro"
+SMK_MODELS = {"pro": ("SMK-37 Pro", ""), "elite": ("SMK-37 Elite", "-elite"), "mke": ("MKE-P37", "-mke")}
+
+
+def board_flags():
+  if BOARD != "smk37":
+    return []
+  prefix, _ = SMK_MODELS[MODEL]
+  return ["-DBOARD_SMK37=1", f'-DSMK_MODEL="{prefix}"']
+
+
 def build_loader():
   LDR.mkdir(parents=True, exist_ok=True)
   src = PLAT / "loader"
   tc_all(
     ("cc", "-c", src / "crt0_ldr.S", "-o", LDR / "crt0_ldr.o"),
-    ("cc", *CFLAGS, *INCLUDES, "-c", src / "loader.c", "-o", LDR / "loader.o"),
+    ("cc", *CFLAGS, *INCLUDES, *board_flags(), "-c", src / "loader.c", "-o", LDR / "loader.o"),
   )
   elf = LDR / "loader.elf"
   tc("ld", "--gc-sections", "-e", "_start", "-T", src / "loader.ld", LDR / "crt0_ldr.o", LDR / "loader.o", "-o", elf)
@@ -209,7 +221,10 @@ def build_loader():
 
 def build_app(cfg):
   FW.mkdir(parents=True, exist_ok=True)
-  flags = [*CFLAGS, *INCLUDES, f'-DAPP_NAME="{cfg["name"]}"', f'-DAPP_VER="{cfg["version"]}"', f'-DFELUCCA_ID="{cfg["product"]}"', *cfg["defines"]]
+  defs = list(cfg["defines"])
+  if BOARD == "smk37":
+    defs = ["-DFOMA_TRS_MIDI=0" if d.startswith("-DFOMA_TRS_MIDI=") else d for d in defs]
+  flags = [*CFLAGS, *INCLUDES, *board_flags(), f'-DAPP_NAME="{cfg["name"]}"', f'-DAPP_VER="{cfg["version"]}"', f'-DFELUCCA_ID="{cfg["product"]}"', *defs]
   objs, cmds = [], []
   for s in [PLAT / "crt0.S", PLAT / "hal/fm1_vec.S", PLAT / "hal/fm1_isr.S"]:
     objs.append(FW / (s.stem + ".o"))
@@ -219,8 +234,9 @@ def build_app(cfg):
     cmds.append(("cc", *flags, "-c", s, "-o", objs[-1]))
   tc_all(*cmds)
   elf = FW / "firmware.elf"
+  ld_script = PLAT / ("app_smk37.ld" if BOARD == "smk37" else "app.ld")
   try:
-    tc("ld", "--gc-sections", "-e", "_start", "-T", PLAT / "app.ld", *objs, "-o", elf)
+    tc("ld", "--gc-sections", "-e", "_start", "-T", ld_script, *objs, "-o", elf)
   except BuildError as e:
     raise BuildError(explain_link(str(e))) from None
   for sect in ("text.bin", "data.bin", "ramtext.bin"):
@@ -312,11 +328,13 @@ def check(img, syms, dis, rt):
     mm = re.search(r"^([0-9a-f]+) .*\s" + name + r"$", syms, re.M)
     return int(mm.group(1), 16) if mm else 0
 
-  ram = sym("_bss_end") - 0x01C08000
+  ram_base = 0x01C06000 if BOARD == "smk37" else 0x01C08000
+  ram_max = 104 * 1024 if BOARD == "smk37" else 96 * 1024
+  ram = sym("_bss_end") - ram_base
   pool = sym("_pool_end") - 0x01C20000
-  notes.append(f"code {len(img) // 1024} of {APP_SLOT // 1024} KiB, RAM {ram // 1024} of 96 KiB, pool {pool // 1024} of 336 KiB")
-  if ram > 96 * 1024:
-    errors.append(f"RAM (.data + .bss) {ram} B > 96 KiB: make big arrays POOL or const")
+  notes.append(f"code {len(img) // 1024} of {APP_SLOT // 1024} KiB, RAM {ram // 1024} of {ram_max // 1024} KiB, pool {pool // 1024} of 336 KiB")
+  if ram > ram_max:
+    errors.append(f"RAM (.data + .bss) {ram} B > {ram_max // 1024} KiB: make big arrays POOL or const")
   if pool > 0x54000:
     errors.append(f"pool {pool} B > 336 KiB")
   return errors, notes
@@ -365,16 +383,26 @@ def mmio_check(files=None):
 
 
 def build_fm1(cfg):
+  global APP_SLOT
+  APP_SLOT = fm1pkg_make.SMK_APP_SLOT if BOARD == "smk37" else fm1pkg_make.APP_SLOT
+  if BOARD == "smk37":
+    prefix, suf = SMK_MODELS[MODEL]
+    cfg = dict(cfg)
+    cfg["product"] = f"{prefix}_972103"
+    out_name = f"{cfg['file']}-smk37{suf}-{cfg['version']}.fwsc"
+  else:
+    out_name = f"{cfg['file']}-{cfg['version']}.fwsc"
   ota = build_loader()
   img, syms, dis, rt = build_app(cfg)
   errors, notes = check(img, syms, dis, rt)
   errors += mmio_check()
   if errors:
     raise BuildError("the FM-1 build is refused (it could crash or brick the FM-1):\n" + "\n".join("  " + e for e in errors))
-  pkg = fm1pkg_make.ufw(fm1pkg_make.flash_image(img, fm1pkg_make.KEY), ota, cfg["product"])
+  pkg = fm1pkg_make.ufw(fm1pkg_make.flash_image(img, fm1pkg_make.KEY, board=BOARD), ota, cfg["product"])
+  SITE.mkdir(parents=True, exist_ok=True)
   (SITE / "firmware.fwsc").write_bytes(pkg)
-  (OUT / f"{cfg['file']}-{cfg['version']}.fwsc").write_bytes(pkg)
-  return notes
+  (OUT / out_name).write_bytes(pkg)
+  return notes, out_name, cfg["product"]
 
 
 # ---- the site
@@ -387,27 +415,31 @@ def build_site():
       shutil.copy(f, SITE / f.name)
 
 
-def build():
+def build(fw_only=False):
   t0 = time.time()
   info = {"id": str(time.time_ns()), "wasm": False, "fwsc": False, "log": ""}
   log = []
   try:
     cfg = config()
     info.update(name=cfg["name"], version=cfg["version"], identity=cfg["product"])
-    build_site()
-    try:
-      n = build_wasm(cfg)
+    if not fw_only:
+      build_site()
+      try:
+        n = build_wasm(cfg)
+        info["wasm"] = True
+        log.append(f"emulator  build/web/firmware.wasm  {n // 1024} KiB")
+      except BuildError as e:
+        log.append(f"emulator: compile failed\n{e}")
+    else:
       info["wasm"] = True
-      log.append(f"emulator  build/web/firmware.wasm  {n // 1024} KiB")
-    except BuildError as e:
-      log.append(f"emulator: compile failed\n{e}")
     if info["wasm"]:  # (a compile error is reported once)
       try:
-        notes = build_fm1(cfg)
+        notes, out_name, prod = build_fm1(cfg)
         info["fwsc"] = True
-        log.append(f"FM-1      build/{cfg['file']}-{cfg['version']}.fwsc  identity {cfg['product']}  ({'; '.join(notes)})")
+        info["identity"] = prod
+        log.append(f"{BOARD.upper()}      build/{out_name}  identity {prod}  ({'; '.join(notes)})")
       except BuildError as e:
-        log.append(f"FM-1: {e}")
+        log.append(f"{BOARD.upper()}: {e}")
   except BuildError as e:
     log.append(str(e))
   info["ok"] = info["wasm"] and info["fwsc"]
@@ -455,15 +487,21 @@ def dev(port):
 
 
 def main():
+  global BOARD, MODEL
   ap = argparse.ArgumentParser()
   ap.add_argument("--dev", type=int, metavar="PORT", help="serve build/web on PORT and rebuild on change")
+  ap.add_argument("--board", choices=("fm1", "smk37"), default="fm1")
+  ap.add_argument("--model", choices=("pro", "elite", "mke"), default="pro")
+  ap.add_argument("--fw-only", action="store_true", help="skip browser wasm build")
   a = ap.parse_args()
+  BOARD = a.board
+  MODEL = a.model
   if not (TC / "pi32v2/bin/clang").exists():
     raise SystemExit("no JieLi toolchain here: run this through ./fm1 (it uses the Docker image)")
   if a.dev:
     dev(a.dev)
     return 0
-  return 0 if build() else 1
+  return 0 if build(fw_only=a.fw_only) else 1
 
 
 if __name__ == "__main__":
