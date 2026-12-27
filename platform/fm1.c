@@ -366,18 +366,6 @@ static void smk_padleds_flush(void) {
 
 static void input_snapshot(void) {
   uint32_t now = fm1_in.notes, taps = fm1_input_note_edges();
-  int32_t ek;
-  while ((ek = smk_extkey_take()) >= 0) {
-    uint32_t k = (uint32_t)(ek >> 8) & 0x3Fu, vel = (uint32_t)ek & 0x7Fu;
-    uint32_t note = 48u + k;
-    uint32_t st = vel ? 0x90u : 0x80u;
-    uint32_t pk = (st >> 4) | (st << 8) | (note << 16) | (vel << 24);
-    if (mi_w - mi_r < MQ) {
-      midi_in_q[mi_w % MQ] = pk;
-      RING_PUBLISH();
-      mi_w++;
-    }
-  }
   in_kp = taps | (now & ~in_keys);
   in_kr = (in_keys & ~now) | (taps & ~now);
   in_keys = now;
@@ -434,6 +422,19 @@ uint32_t keys(void) { return in_keys; }
 int key_held(int k) { return (unsigned)k < KEY_COUNT && (in_keys >> k & 1u); }
 int key_pressed(int k) { return (unsigned)k < KEY_COUNT && (in_kp >> k & 1u); }
 int key_released(int k) { return (unsigned)k < KEY_COUNT && (in_kr >> k & 1u); }
+int key_ext_take(int *key, int *vel) {
+#if BOARD_SMK37
+  int32_t ek = smk_extkey_take();
+  if (ek < 0) return 0;
+  *key = (int)((uint32_t)(ek >> 8) & 0x3Fu);
+  *vel = (int)((uint32_t)ek & 0x7Fu);
+  return 1;
+#else
+  (void)key;
+  (void)vel;
+  return 0;
+#endif
+}
 uint32_t buttons(void) { return in_btn; }
 int button_held(int b) { return (unsigned)b < BTN_COUNT && (in_btn >> b & 1u); }
 int button_pressed(int b) { return (unsigned)b < BTN_COUNT && (in_bp >> b & 1u); }

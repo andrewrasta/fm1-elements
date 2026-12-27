@@ -54,6 +54,7 @@ uint32_t keys(void);      /* bit k: key k held */
 int key_held(int k);
 int key_pressed(int k);
 int key_released(int k);
+int key_ext_take(int *key, int *vel); /* SMK-37 outer 10 keys (0..4, 32..36); 0 on FM-1 */
 
 /* ---- buttons */
 enum {

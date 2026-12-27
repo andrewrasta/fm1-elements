@@ -250,7 +250,7 @@ static void holdDuo(void);
 static unsigned soloNow, friendPads, friendSolo;
 // Keys. Remember what each one started, so its release always finds it.
 // Notes from MIDI follow the keys in the same list, each with where it came from.
-enum { MIDI_NOTES = 16, SENDERS = KEY_COUNT + MIDI_NOTES };
+enum { EXT_KEYS = 10, ALL_KEYS = KEY_COUNT + EXT_KEYS, MIDI_NOTES = 16, SENDERS = ALL_KEYS + MIDI_NOTES };
 static struct {
   uint8_t on, bus, note;
   uint16_t from;
@@ -264,10 +264,10 @@ static __attribute__((noinline)) void letKey(int k) {
   captureOff(sent[k].note);
 }
 static void letKeys(void) {
-  for (int k = 0; k < KEY_COUNT; k++) letKey(k);
+  for (int k = 0; k < ALL_KEYS; k++) letKey(k);
 }
 static void letMidi(void) {
-  for (int k = KEY_COUNT; k < SENDERS; k++) letKey(k);
+  for (int k = ALL_KEYS; k < SENDERS; k++) letKey(k);
 }
 static void letAll(void) {
   letKeys();
@@ -306,7 +306,7 @@ static void heardMidi(int status, int pitch, int vel) {
     letMidi();
   if (what != 8 && what != 9)
     return;
-  for (int k = KEY_COUNT; k < SENDERS; k++) {
+  for (int k = ALL_KEYS; k < SENDERS; k++) {
     if (sent[k].on && sent[k].from == from)
       letKey(k);
     if (!sent[k].on)
@@ -320,7 +320,7 @@ static void heardMidi(int status, int pitch, int vel) {
 static int noteFor(int k) {
   int o = patch()->v[P_OCT] - 2;
   if (drum(kind))
-    return k % ROWS;
+    return ((k % ROWS) + ROWS) % ROWS;
   return song.g[G_SCALE] == SCALE_CHROMATIC ? clamp(CHROMA + 12 + k + 12 * o, CHROMA, 127)
                                             : clamp(14 + k + 7 * o, 0, CHROMA - 1);
 }
@@ -422,11 +422,46 @@ static void keyboard(void) {
     if (!held && !holdByte)
       letKey(k);
   }
+  static unsigned extDown;
+  {
+    int ek, ev;
+    while (key_ext_take(&ek, &ev)) {
+      int idx = ek < 5 ? ek : (ek >= 32 && ek < 37 ? 5 + (ek - 32) : -1);
+      if (idx < 0) continue;
+      int slot = KEY_COUNT + idx, rel = ek - 5;
+      if (ev > 0) {
+        extDown |= 1u << idx;
+        posterUntil = 0;
+        if (!overlay && page != SEQ) {
+          int latched = 0;
+          for (int j = 0; j < KEY_COUNT; j++) latched |= sent[j].on && (before >> j & 1);
+          for (int j = 0; j < EXT_KEYS; j++) latched |= sent[KEY_COUNT + j].on && (extDown >> j & 1) && j != idx;
+          if (holdByte && !latched) {
+            int same = sent[slot].on;
+            letKeys();
+            if (same) continue;
+          }
+          letKey(slot);
+          int note = noteFor(rel), vel = drum(kind) ? clamp(3 - ek / ROWS, 1, 3) : clamp(1 + ev * 3 / 128, 1, 3);
+          lastNote = note;
+          if (drum(kind)) editRow = note;
+          startNote(slot, note, vel);
+        }
+      } else {
+        extDown &= ~(1u << idx);
+        if (!holdByte) letKey(slot);
+      }
+    }
+  }
   static int held;
-  if (held && !holdByte)
+  if (held && !holdByte) {
     for (int k = 0; k < KEY_COUNT; k++)
       if (!(down >> k & 1))
         letKey(k);
+    for (int j = 0; j < EXT_KEYS; j++)
+      if (!(extDown >> j & 1))
+        letKey(KEY_COUNT + j);
+  }
   held = holdByte;
   capturePads(pads);
   padsNow = overlay == PERFORM ? pads : 0;
